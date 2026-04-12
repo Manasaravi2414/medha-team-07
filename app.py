@@ -1,192 +1,268 @@
 import streamlit as st
+import random, sqlite3, os
+from datetime import datetime
 import folium
 from folium.plugins import HeatMap
-from streamlit.components.v1 import html
-from core.propagation import propagate_risk
-from core.ml_model import train_model, predict_risk
-import random
-import time
-from PIL import Image
-import os
+import streamlit.components.v1 as components
+import pandas as pd
+import plotly.express as px
 
-st.set_page_config(page_title="RISKNET", layout="wide")
+st.set_page_config(layout="wide")
 
-# ---------------- 🎨 UI ---------------- #
+# ---------------- STYLE ---------------- #
 st.markdown("""
 <style>
-body {
-    background: linear-gradient(to right, #eef2f3, #ffffff);
+.stButton > button {
+    background: linear-gradient(90deg,#2563EB,#06B6D4);
+    color:white;
+    border:none;
+    border-radius:10px;
+    height:50px;
+    font-size:16px;
 }
-
-/* Sidebar */
-section[data-testid="stSidebar"] {
-    background-color: #1e1e2f;
-}
-section[data-testid="stSidebar"] * {
-    color: white !important;
-}
-
-/* Cards */
 .card {
-    padding: 12px;
-    border-radius: 10px;
-    margin: 8px 0;
-    color: white;
+    padding:15px;
+    border-radius:12px;
+    background:white;
+    box-shadow:0px 4px 10px rgba(0,0,0,0.08);
+    margin:10px 0;
 }
-
-/* Risk colors */
-.high { background: #ff4b4b; }
-.medium { background: #ffa500; }
-.low { background: #28a745; }
-
 </style>
 """, unsafe_allow_html=True)
 
-# ---------------- HEADER (BALANCED) ---------------- #
-col1, col2 = st.columns([1.5, 4])
-
+# ---------------- HEADER ---------------- #
+col1,col2 = st.columns([1,6])
 with col1:
     if os.path.exists("logo.png"):
-        st.image("logo.png", width=110)
-
+        st.image("logo.png", width=70)
 with col2:
-    st.markdown("""
-    <div style="
-        margin-top:10px;
-        padding:10px;
-        border-radius:10px;
-        background: linear-gradient(90deg, #ff4b4b, #ff7b7b);
-        color:white;
-    ">
-        <h2 style="margin:0;">RISKNET</h2>
-        <p style="margin:0; font-size:14px;">AI-Based Urban Risk Intelligence System</p>
-    </div>
-    """, unsafe_allow_html=True)
+    st.markdown("<h1 style='color:#2563EB;'>RISKNET</h1>", unsafe_allow_html=True)
 
-# ---------------- SIDEBAR ---------------- #
-st.sidebar.header("⚙ Controls")
+# ---------------- LOGIN ---------------- #
+users = {
+    "admin": {"password": "admin123", "role": "admin"},
+    "user": {"password": "user123", "role": "user"}
+}
 
-auto = st.sidebar.checkbox("Auto Mode", True)
+if "auth" not in st.session_state:
+    st.session_state.auth = False
 
-if auto:
-    t = random.randint(0, 23)
-    traffic = random.randint(10, 100)
-    weather = random.randint(1, 5)
+if not st.session_state.auth:
+    st.subheader("Login")
 
-    st.sidebar.write("🤖 Auto Generated")
-    st.sidebar.write(f"Time: {t}")
-    st.sidebar.write(f"Traffic: {traffic}")
-    st.sidebar.write(f"Weather: {weather}")
-else:
-    t = st.sidebar.slider("Time", 0, 23, 12)
-    traffic = st.sidebar.slider("Traffic", 0, 100, 50)
-    weather = st.sidebar.slider("Weather", 1, 5, 3)
+    role_choice = st.selectbox("Select Role", ["user", "admin"])
+    u = st.text_input("Username")
+    p = st.text_input("Password", type="password")
 
-# ---------------- MODEL ---------------- #
-model = train_model()
+    if st.button("Login"):
+        if u in users and users[u]["password"] == p and users[u]["role"] == role_choice:
+            st.session_state.auth = True
+            st.session_state.role = role_choice
+            st.rerun()
+        else:
+            st.error("Invalid credentials or role mismatch")
+    st.stop()
 
-# ---------------- FUNCTIONS ---------------- #
-def risk_level(r):
-    return "High" if r > 0.75 else "Medium" if r > 0.5 else "Low"
+# ---------------- ROLE BADGE ---------------- #
+role_color = "#EF4444" if st.session_state.role=="admin" else "#10B981"
+st.markdown(f"""
+<span style='background:{role_color};
+padding:6px 12px;
+border-radius:8px;
+color:white;
+font-weight:bold;'>
+{st.session_state.role.upper()} MODE
+</span>
+""", unsafe_allow_html=True)
 
-def risk_type(r, z):
-    if z == "Industrial" and r > 0.6:
-        return "Accident Risk"
-    if z == "Hospital" and r > 0.5:
-        return "Emergency Delay"
-    if z == "Market" and r > 0.5:
-        return "Traffic Congestion"
-    if z == "Residential" and r > 0.4:
-        return "Goods Shortage"
-    return "Normal"
+# ---------------- DB ---------------- #
+conn = sqlite3.connect("data.db", check_same_thread=False)
+c = conn.cursor()
+c.execute("CREATE TABLE IF NOT EXISTS history (time TEXT, zone INT, type TEXT, risk INT)")
+conn.commit()
+
+# ---------------- LOGIC ---------------- #
+def compute_risk(t,w,tv,g):
+    score = 0
+    score += 30 if t>80 else 20 if t>60 else 10
+    score += 25 if w>38 else 15 if w>32 else 5
+    score += 25 if 17<=tv<=21 else 10
+    score += 30 if g<30 else 20 if g<50 else 5
+    return min(score,100)
+
+def get_risk_type(t,g):
+    if g < 30: return "Goods Shortage"
+    if t > 80: return "Traffic"
+    return "Accident"
+
+def suggest(rt):
+    if rt=="Goods Shortage": return "Dispatch supplies"
+    if rt=="Traffic": return "Divert vehicles"
+    return "Emergency response needed"
 
 # ---------------- DATA ---------------- #
-zones = []
-types = ["Hospital", "Market", "Industrial", "Residential"]
+def generate():
+    zones=[]
+    types=["Hospital","Market","Industrial","Residential","School","Highway"]
 
-for i in range(20):
-    zones.append({
-        "id": i+1,
-        "lat": 17.3850 + random.uniform(-0.02, 0.02),
-        "lon": 78.4867 + random.uniform(-0.02, 0.02),
-        "type": random.choice(types)
-    })
+    for i in range(10):
+        t=random.randint(20,100)
+        w=random.randint(25,40)
+        tv=random.randint(0,23)
+        g=random.randint(10,100)
 
-# ---------------- ML ---------------- #
-for z in zones:
-    tr = max(0, min(100, traffic + random.randint(-20, 20)))
-    we = max(1, min(5, weather + random.randint(-1, 1)))
-    ti = max(0, min(23, t + random.randint(-2, 2)))
+        p=compute_risk(t,w,tv,g)
+        rt=get_risk_type(t,g)
 
-    z["risk"] = predict_risk(model, tr, we, ti)
-    z["risk"] = max(0, min(1, z["risk"]))
+        zones.append({
+            "id":i+1,
+            "lat":17.38+random.uniform(-0.02,0.02),
+            "lon":78.48+random.uniform(-0.02,0.02),
+            "zone":random.choice(types),
+            "prob":p,
+            "traffic":t,
+            "weather":w,
+            "goods":g,
+            "risk_type":rt,
+            "notes":"Auto generated"
+        })
 
-    z["level"] = risk_level(z["risk"])
-    z["rtype"] = risk_type(z["risk"], z["type"])
-    z["prob"] = int(z["risk"] * 100)
+        c.execute("INSERT INTO history VALUES (?,?,?,?)",
+                  (str(datetime.now()),i+1,rt,p))
 
-zones = sorted(zones, key=lambda x: x["risk"], reverse=True)
+    conn.commit()
+    return zones
 
-# ---------------- TABS ---------------- #
-tab1, tab2 = st.tabs(["🗺 Map View", "📊 Dashboard"])
+if "zones" not in st.session_state:
+    st.session_state.zones = generate()
+
+zones = st.session_state.zones
+df = pd.DataFrame(zones)
+
+# ---------------- SIDEBAR ROLE INFO ---------------- #
+st.sidebar.markdown("### 🔐 Access Level")
+
+if st.session_state.role=="admin":
+    st.sidebar.success("Admin: Full control")
+else:
+    st.sidebar.info("User: View only")
+    st.sidebar.warning("Admin controls disabled")
+
+# ---------------- ADMIN PANEL ---------------- #
+if st.session_state.role=="admin":
+    st.sidebar.header("Admin Controls")
+
+    if st.sidebar.button("Auto Generate"):
+        st.session_state.zones = generate()
+
+    st.sidebar.subheader("Add New Zone")
+
+    zone_type = st.sidebar.selectbox("Zone Type",
+        ["Hospital","Market","Industrial","Residential","School","Highway"])
+
+    risk_type_manual = st.sidebar.selectbox("Risk Type",
+        ["Auto Detect","Traffic","Accident","Goods Shortage"])
+
+    t = st.sidebar.slider("Traffic",0,100,50)
+    w = st.sidebar.slider("Weather",20,50,30)
+    tv = st.sidebar.slider("Time",0,23,12)
+    g = st.sidebar.slider("Goods",0,100,50)
+
+    notes = st.sidebar.text_input("Admin Notes")
+
+    if st.sidebar.button("Add Zone"):
+        p = compute_risk(t,w,tv,g)
+        rt = get_risk_type(t,g) if risk_type_manual=="Auto Detect" else risk_type_manual
+
+        st.session_state.zones.append({
+            "id": len(st.session_state.zones)+1,
+            "lat":17.38+random.uniform(-0.02,0.02),
+            "lon":78.48+random.uniform(-0.02,0.02),
+            "zone":zone_type,
+            "prob":p,
+            "traffic":t,
+            "weather":w,
+            "goods":g,
+            "risk_type":rt,
+            "notes":notes
+        })
+
+        st.success("Zone Added")
+
+# ---------------- NAV ---------------- #
+if "page" not in st.session_state:
+    st.session_state.page="Map"
+
+st.markdown("### Navigation")
+c1,c2,c3,c4 = st.columns(4)
+
+if c1.button("🗺 Map", use_container_width=True):
+    st.session_state.page="Map"
+if c2.button("📊 Dashboard", use_container_width=True):
+    st.session_state.page="Dashboard"
+if c3.button("📋 All Zones", use_container_width=True):
+    st.session_state.page="All"
+if c4.button("📜 History", use_container_width=True):
+    st.session_state.page="History"
 
 # ---------------- MAP ---------------- #
-with tab1:
-    m = folium.Map(location=[17.3850, 78.4867], zoom_start=13)
-
-    HeatMap([[z["lat"], z["lon"], z["risk"]] for z in zones]).add_to(m)
+if st.session_state.page=="Map":
+    m=folium.Map(location=[17.38,78.48],zoom_start=13)
 
     for z in zones:
-        color = "red" if z["level"]=="High" else "orange" if z["level"]=="Medium" else "green"
-
         folium.CircleMarker(
-            [z["lat"], z["lon"]],
-            radius=5 + z["risk"]*8,
-            popup=f"{z['type']} | {z['rtype']} ({z['prob']}%)",
-            color=color,
-            fill=True
+            [z["lat"],z["lon"]],
+            radius=8,
+            color="red" if z["prob"]>70 else "green",
+            fill=True,
+            popup=f"""
+            Zone {z['id']}<br>
+            Risk: {z['prob']}%<br>
+            Type: {z['risk_type']}<br>
+            Notes: {z.get('notes','')}<br>
+            💡 {suggest(z['risk_type'])}
+            """
         ).add_to(m)
 
-    html(m._repr_html_(), height=500)
+    HeatMap([[z["lat"],z["lon"],z["prob"]/100] for z in zones]).add_to(m)
+    components.html(m._repr_html_(), height=500)
 
 # ---------------- DASHBOARD ---------------- #
-with tab2:
-    st.subheader("📊 Risk Overview")
+elif st.session_state.page=="Dashboard":
 
-    cols = st.columns(2)
+    st.subheader("📊 Dashboard")
 
-    for i, z in enumerate(zones[:10]):
-        color_class = "high" if z["level"]=="High" else "medium" if z["level"]=="Medium" else "low"
+    c1,c2,c3,c4 = st.columns(4)
+    c1.metric("Zones", len(df))
+    c2.metric("Avg Risk", int(df["prob"].mean()))
+    c3.metric("High Risk", len(df[df["prob"]>70]))
+    c4.metric("Low Risk", len(df[df["prob"]<=70]))
 
-        with cols[i % 2]:
-            st.markdown(f"""
-            <div class='card {color_class}'>
-            <b>Zone {z['id']}</b><br>
-            📍 {z['type']}<br>
-            ⚠ {z['rtype']}<br>
-            🔥 {z['prob']}%
-            </div>
-            """, unsafe_allow_html=True)
+    st.plotly_chart(px.bar(df,x="id",y="prob",color="prob",
+                           color_continuous_scale="RdYlGn_r"),
+                    use_container_width=True)
 
-            st.progress(z["risk"])
+    for z in zones:
+        st.markdown(f"""
+        <div class='card'>
+        Zone {z['id']} - {z['zone']}<br>
+        Risk: {z['prob']}%<br>
+        Type: {z['risk_type']}<br>
+        Notes: {z.get('notes','')}<br>
+        💡 {suggest(z['risk_type'])}
+        </div>
+        """, unsafe_allow_html=True)
 
-# ---------------- ALERTS ---------------- #
-st.subheader("🚨 Live Alerts")
+# ---------------- ALL ---------------- #
+elif st.session_state.page=="All":
+    st.dataframe(df, use_container_width=True)
 
-for z in zones[:3]:
-    if z["level"] == "High":
-        st.error(f"Zone {z['id']} → {z['rtype']} ({z['prob']}%)")
+# ---------------- HISTORY ---------------- #
+elif st.session_state.page=="History":
 
-# ---------------- LIVE ---------------- #
-if "run" not in st.session_state:
-    st.session_state.run = False
-
-if st.sidebar.button("Start Live"):
-    st.session_state.run = True
-
-if st.sidebar.button("Stop"):
-    st.session_state.run = False
-
-if st.session_state.run:
-    time.sleep(2)
-    st.rerun()
+    if st.session_state.role!="admin":
+        st.error("🔒 Access Denied")
+    else:
+        data=c.execute("SELECT * FROM history").fetchall()
+        st.dataframe(pd.DataFrame(data,
+                     columns=["time","zone","type","risk"]).tail(50))
